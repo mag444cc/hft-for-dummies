@@ -63,6 +63,13 @@ pub struct MarketMaker {
     jump: Option<Momentum>,
     /// After a Binance jump: which of our sides steps back, and until when.
     jump_side: Option<(Side, Instant)>,
+    /// Since when we've held the current position (long or short), for `max_hold_secs`.
+    position_since: Option<Instant>,
+    last_position_sign: Decimal,
+    /// Fills waiting to be scored `markout_secs` later: when, side, price.
+    unscored_fills: VecDeque<(Instant, Side, Decimal)>,
+    /// The latest fill scores (bps, + = the price went our way), for `markout_guard_bps`.
+    markouts: VecDeque<Decimal>,
     /// Candles of Binance's price for the indicator leans (each only when
     /// its setting is on).
     rsi_fast: Option<Candles>,
@@ -144,6 +151,10 @@ impl MarketMaker {
             big_move,
             jump,
             jump_side: None,
+            position_since: None,
+            last_position_sign: Decimal::ZERO,
+            unscored_fills: VecDeque::new(),
+            markouts: VecDeque::new(),
             channel,
             recent_fills: VecDeque::new(),
             holding_since: None,
@@ -203,6 +214,7 @@ impl MarketMaker {
                     big_move.on_price(mid, stamp.received_at);
                 }
                 self.watch_for_jumps(mid, stamp.received_at);
+                self.score_fills(now);
                 if let Some(channel) = &mut self.channel {
                     channel.on_price(mid.to_f64().unwrap_or(0.0), stamp.received_at);
                 }
@@ -260,6 +272,7 @@ impl MarketMaker {
                 if *venue != self.inventory.position {
                     tracing::warn!(ours = %self.inventory.position, exchange = %venue, "using the exchange's position");
                     self.inventory.adopt(*venue);
+                    self.track_position_age(now);
                 }
                 // The bot never holds more than max_position, so a bigger
                 // position was opened by hand. Quoting would trade it down.
@@ -402,8 +415,8 @@ impl MarketMaker {
             return (none, "order book is stale, not quoting");
         }
         match self.fair.get(now, self.reference_stale()) {
-            Ok(fair) => (
-                strategy::quote_adjusted(
+            Ok(fair) => {
+                let quotes = strategy::quote_adjusted(
                     self.lean_with_binance(fair, now),
                     self.inventory.position,
                     &self.config,
@@ -411,9 +424,9 @@ impl MarketMaker {
                     self.ticks,
                     self.spread_bps(),
                     self.adjust(now),
-                ),
-                "quoting",
-            ),
+                );
+                (self.join_only(quotes, book), "quoting")
+            }
             Err(NotReady::NoPrice) => (none, "waiting for Binance"),
             Err(NotReady::Stale) => (none, "Binance price is stale, not quoting"),
             Err(NotReady::WarmingUp) => (
@@ -428,6 +441,10 @@ impl MarketMaker {
             return;
         }
         self.track_holding(now);
+        self.track_position_age(now);
+        if self.config.markout_guard_bps.is_some() {
+            self.unscored_fills.push_back((now, fill.side, fill.price));
+        }
         // What this fill earned against fair value right now: the spread part
         // of our profit (the rest is what the position did afterwards).
         self.trades += 1;
@@ -537,6 +554,29 @@ impl MarketMaker {
             return fair;
         }
         fair * (Decimal::ONE + shift / Decimal::from(10_000))
+    }
+
+    /// With `join_only`: never better than the best price others show. Our
+    /// own resting order isn't "others", so a level that is only us is skipped.
+    fn join_only(&self, quotes: Quotes, book: &Book) -> Quotes {
+        if !self.config.join_only {
+            return quotes;
+        }
+        let others = |levels: Vec<(&Decimal, &Decimal)>, ours: &Option<Order>| {
+            levels.into_iter().find_map(|(price, size)| {
+                let mine = ours
+                    .as_ref()
+                    .filter(|o| o.price == *price)
+                    .map_or(Decimal::ZERO, |o| o.size);
+                (*size > mine).then_some(*price)
+            })
+        };
+        let best_bid = others(book.bids.iter().rev().collect(), &self.bid);
+        let best_ask = others(book.asks.iter().collect(), &self.ask);
+        Quotes {
+            bid: quotes.bid.map(|b| best_bid.map_or(b, |best| b.min(best))),
+            ask: quotes.ask.map(|a| best_ask.map_or(a, |best| a.max(best))),
+        }
     }
 
     /// Rebuild the slow signals (channel, RSI and MACD candles) from past
@@ -825,6 +865,19 @@ impl MarketMaker {
                 Side::Sell => adjust.ask_bps += widen,
             }
         }
+        if let (Some(limit), Some(since)) = (self.config.max_hold_secs, self.position_since)
+            && now.saturating_duration_since(since) >= Duration::from_secs(limit)
+        {
+            // Closing side closer, adding side further out.
+            let exit = self.config.hold_exit_bps;
+            if self.inventory.position > Decimal::ZERO {
+                adjust.ask_bps -= exit;
+                adjust.bid_bps += exit;
+            } else if self.inventory.position < Decimal::ZERO {
+                adjust.bid_bps -= exit;
+                adjust.ask_bps += exit;
+            }
+        }
         adjust.skew = self.hold_skew(now);
         if let (Some(limit), Some(big_move)) = (self.config.big_move_bps, &self.big_move)
             && let Some(moved) = big_move.move_bps()
@@ -837,6 +890,67 @@ impl MarketMaker {
             }
         }
         adjust
+    }
+
+    /// Start the holding clock when a position opens or flips side, stop it when flat.
+    fn track_position_age(&mut self, now: Instant) {
+        let position = self.inventory.position;
+        let side = if position > Decimal::ZERO {
+            Decimal::ONE
+        } else if position < Decimal::ZERO {
+            Decimal::NEGATIVE_ONE
+        } else {
+            Decimal::ZERO
+        };
+        if position.is_zero() {
+            self.position_since = None;
+        } else if self.position_since.is_none() || self.last_position_sign != side {
+            self.position_since = Some(now);
+        }
+        self.last_position_sign = side;
+    }
+
+    /// With `markout_guard_bps`: score fills that are `markout_secs` old
+    /// against today's fair value, keeping the last `markout_fills` scores.
+    fn score_fills(&mut self, now: Instant) {
+        if self.config.markout_guard_bps.is_none() {
+            return;
+        }
+        let wait = Duration::from_secs(self.config.markout_secs);
+        let Ok(fair) = self.fair.get(now, self.reference_stale()) else {
+            return;
+        };
+        while let Some(&(at, side, price)) = self.unscored_fills.front() {
+            if now.saturating_duration_since(at) < wait || price.is_zero() {
+                break;
+            }
+            self.unscored_fills.pop_front();
+            let moved = (fair - price) / price * Decimal::from(10_000);
+            self.markouts.push_back(match side {
+                Side::Buy => moved,
+                Side::Sell => -moved,
+            });
+            while self.markouts.len() > self.config.markout_fills {
+                self.markouts.pop_front();
+            }
+        }
+    }
+
+    /// `markout_widen_bps` while the average of the last `markout_fills`
+    /// fill scores is below minus `markout_guard_bps`.
+    fn markout_bps(&self) -> Decimal {
+        let Some(guard) = self.config.markout_guard_bps else {
+            return Decimal::ZERO;
+        };
+        if self.markouts.len() < self.config.markout_fills {
+            return Decimal::ZERO;
+        }
+        let average = self.markouts.iter().sum::<Decimal>() / Decimal::from(self.markouts.len());
+        if average < -guard {
+            self.config.markout_widen_bps
+        } else {
+            Decimal::ZERO
+        }
     }
 
     /// With `jump_bps`: when Binance has just moved that far within
@@ -869,7 +983,7 @@ impl MarketMaker {
             _ => None,
         };
         let spread = jumpy.map_or(self.config.spread_bps, |j| j.max(self.config.spread_bps));
-        spread + self.time_of_day_bps()
+        spread + self.time_of_day_bps() + self.markout_bps()
     }
 
     /// `busy_spread_bps` around the US open (weekdays, New York time) and
@@ -1896,6 +2010,113 @@ mod tests {
         let later = jumped + after;
         binance(&mut mm, &bid, &ask, later);
         mm.wanted_quotes(later).0
+    }
+
+    #[test]
+    fn a_position_held_too_long_is_pushed_out() {
+        // Long 1, quoting 99.90 / 100.10 (no skew). After max_hold_secs the
+        // ask comes 2 bps closer to sell it, and the bid 2 bps further out.
+        let (mut mm, now) = warmed_up();
+        mm.config.max_hold_secs = Some(300);
+        mm.config.hold_exit_bps = d("2");
+        filled(&mut mm, 1, Side::Buy, now);
+        let early = now + Duration::from_secs(100);
+        still(&mut mm, early);
+        let before = mm.wanted_quotes(early).0;
+        let late = now + Duration::from_secs(301);
+        still(&mut mm, late);
+        let after = mm.wanted_quotes(late).0;
+        assert!(
+            before.ask.unwrap() - after.ask.unwrap() >= d("0.019"),
+            "{before:?} {after:?}"
+        );
+        assert!(before.bid.unwrap() - after.bid.unwrap() >= d("0.019"));
+        // Flat again: the clock stops.
+        filled(&mut mm, 2, Side::Sell, late);
+        let flat = mm.wanted_quotes(late).0;
+        assert_eq!(flat.ask, before.ask);
+    }
+
+    #[test]
+    fn join_only_never_beats_the_best_price_alone() {
+        let (mut mm, now) = warmed_up();
+        // Others: 99.85 bid / 100.15 ask. We'd quote 99.90 / 100.10, inside them.
+        let book = Book::from_levels(
+            &[(d("99.85"), d("5")), (d("99.80"), d("5"))],
+            &[(d("100.15"), d("5")), (d("100.20"), d("5"))],
+        );
+        mm.on_event(&Event::Book(book.clone(), Stamp::at(now)), now);
+        assert_eq!(
+            mm.wanted_quotes(now).0.bid,
+            Some(d("99.90")),
+            "off: we improve"
+        );
+        mm.config.join_only = true;
+        let q = mm.wanted_quotes(now).0;
+        assert_eq!(
+            (q.bid, q.ask),
+            (Some(d("99.85")), Some(d("100.15"))),
+            "we join"
+        );
+        // If the 99.85 bid is only our own order, the others' best is 99.80.
+        mm.bid = Some(Order {
+            side: Side::Buy,
+            price: d("99.85"),
+            size: d("5"),
+            client_id: 9,
+        });
+        assert_eq!(mm.wanted_quotes(now).0.bid, Some(d("99.80")));
+        // A wider quote than the best stays where it is.
+        mm.config.spread_bps = d("30");
+        mm.bid = None;
+        assert_eq!(mm.wanted_quotes(now).0.bid, Some(d("99.70")));
+    }
+
+    #[test]
+    fn bad_fills_widen_the_spread_until_they_recover() {
+        let (mut mm, now) = warmed_up();
+        mm.config.markout_guard_bps = Some(d("1"));
+        mm.config.markout_widen_bps = d("2");
+        mm.config.markout_secs = 30;
+        mm.config.markout_fills = 10;
+        let base = mm.spread_bps();
+        // Ten buys at 100.10; 30 s later Binance (fair) is down at ~99.95: each about -15 bps.
+        for i in 0..10u64 {
+            let at = now + Duration::from_secs(i);
+            mm.on_event(
+                &Event::Fill(Fill {
+                    trade_id: 100 + i,
+                    client_id: None,
+                    side: Side::Buy,
+                    price: d("100.10"),
+                    size: d("0.1"),
+                    fee: Decimal::ZERO,
+                    order_finished: false,
+                }),
+                at,
+            );
+        }
+        let later = now + Duration::from_secs(45);
+        binance(&mut mm, "99.85", "100.05", later);
+        assert_eq!(mm.spread_bps(), base + d("2"), "picked off: wider");
+        // Ten good fills (buys well under fair) bring the average back up.
+        for i in 0..10u64 {
+            let at = later + Duration::from_secs(i);
+            mm.on_event(
+                &Event::Fill(Fill {
+                    trade_id: 200 + i,
+                    client_id: None,
+                    side: Side::Buy,
+                    price: d("99.70"),
+                    size: d("0.1"),
+                    fee: Decimal::ZERO,
+                    order_finished: false,
+                }),
+                at,
+            );
+        }
+        binance(&mut mm, "99.85", "100.05", later + Duration::from_secs(60));
+        assert_eq!(mm.spread_bps(), base, "recovered");
     }
 
     #[test]

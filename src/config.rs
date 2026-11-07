@@ -91,6 +91,31 @@ pub struct Config {
     pub jump_widen_bps: Decimal,
     #[serde(default = "default_jump_hold_secs")]
     pub jump_hold_secs: u64,
+    /// After holding a position (same side) this long, move the side that
+    /// closes it `hold_exit_bps` closer to fair value and the side that would
+    /// add to it as far out. A long-held position is where the big dry-run
+    /// losses came from in run 2. Off when unset.
+    #[serde(default)]
+    pub max_hold_secs: Option<u64>,
+    #[serde(default = "default_hold_exit_bps")]
+    pub hold_exit_bps: Decimal,
+    /// Never post a better price than the best one others already show: join
+    /// it instead. Alone at the front of the book is where the fastest
+    /// traders pick us off. Off unless true.
+    #[serde(default)]
+    pub join_only: bool,
+    /// Score each fill `markout_secs` later against fair value (bps, + = it
+    /// went our way). When the average of the last `markout_fills` is worse
+    /// than minus this, quote `markout_widen_bps` wider until it recovers: a
+    /// safety net for when the market changes. Off when unset.
+    #[serde(default)]
+    pub markout_guard_bps: Option<Decimal>,
+    #[serde(default = "default_markout_widen_bps")]
+    pub markout_widen_bps: Decimal,
+    #[serde(default = "default_markout_secs")]
+    pub markout_secs: u64,
+    #[serde(default = "default_markout_fills")]
+    pub markout_fills: usize,
     /// If Binance has moved in a clean channel over the last `channel_secs`
     /// (a straight-line fit explains at least `channel_fit` of the moves,
     /// 0 to 1), lean both quotes up to this many bps towards the line: up
@@ -270,6 +295,22 @@ fn default_fill_imbalance_secs() -> u64 {
     60
 }
 
+fn default_hold_exit_bps() -> Decimal {
+    Decimal::TWO
+}
+
+fn default_markout_widen_bps() -> Decimal {
+    Decimal::TWO
+}
+
+fn default_markout_secs() -> u64 {
+    30
+}
+
+fn default_markout_fills() -> usize {
+    20
+}
+
 fn default_book_lean_levels() -> u32 {
     1
 }
@@ -424,6 +465,19 @@ impl Config {
         }
         if self.fill_imbalance_bps.is_some() && self.fill_imbalance_secs == 0 {
             bail!("fill_imbalance_secs must be greater than 0");
+        }
+        if self.max_hold_secs == Some(0) || self.hold_exit_bps < Decimal::ZERO {
+            bail!("max_hold_secs must be above 0 and hold_exit_bps not negative");
+        }
+        if self.markout_guard_bps.is_some_and(|b| b < Decimal::ZERO)
+            || (self.markout_guard_bps.is_some()
+                && (self.markout_secs == 0
+                    || self.markout_fills < 2
+                    || self.markout_widen_bps <= Decimal::ZERO))
+        {
+            bail!(
+                "markout_guard_bps: not negative, with markout_secs > 0, markout_fills >= 2, markout_widen_bps > 0"
+            );
         }
         if self.book_lean_bps.is_some_and(|b| b.is_zero()) {
             bail!("a book_lean_bps of 0 does nothing; leave it out instead");
@@ -710,6 +764,29 @@ mod tests {
         assert!(config.validate().is_ok());
         config.momentum_ms = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn hold_limit_join_only_and_markout_guard_are_off_unless_asked_for() {
+        let mut config = Config::load(Path::new("bot.toml")).unwrap();
+        assert_eq!(
+            (
+                config.max_hold_secs,
+                config.join_only,
+                config.markout_guard_bps
+            ),
+            (None, false, None)
+        );
+        assert_eq!((config.markout_secs, config.markout_fills), (30, 20));
+        config.max_hold_secs = Some(600);
+        config.markout_guard_bps = Some(Decimal::ONE);
+        config.join_only = true;
+        assert!(config.validate().is_ok());
+        config.max_hold_secs = Some(0);
+        assert!(config.validate().is_err());
+        config.max_hold_secs = Some(600);
+        config.markout_fills = 1;
+        assert!(config.validate().is_err(), "an average of one fill");
     }
 
     #[test]
